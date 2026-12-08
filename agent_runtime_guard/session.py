@@ -56,10 +56,13 @@ DEFAULT_BLOCKED_TOOLS: frozenset[str] = frozenset(
     {
         "write_file",
         "edit_file",
+        "delete_file",
         "delegate_task",
         "run_command",
     }
 )
+
+HANDOFF_ELIGIBLE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,18 @@ class SessionMetrics:
     filtered_async_wakeups: int
     total_records: int
     malformed_lines: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "compaction_count",
+            "real_owner_turns",
+            "filtered_async_wakeups",
+            "total_records",
+            "malformed_lines",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{field_name} must be a non-negative integer, got {val!r}")
 
 
 def _extract_text_preview(record: dict[str, Any]) -> str:
@@ -165,16 +180,20 @@ class SessionCircuitBreaker:
         max_owner_turns: int = DEFAULT_MAX_OWNER_TURNS,
         blocked_tools: frozenset[str] = DEFAULT_BLOCKED_TOOLS,
         allowed_handoff_basenames: frozenset[str] = frozenset(),
+        handoff_eligible_tools: frozenset[str] = HANDOFF_ELIGIBLE_TOOLS,
     ) -> None:
-        if max_compactions < 1:
+        if isinstance(max_compactions, bool) or max_compactions < 1:
             raise ValueError(f"max_compactions must be >= 1, got {max_compactions!r}")
-        if max_owner_turns < 1:
+        if isinstance(max_owner_turns, bool) or max_owner_turns < 1:
             raise ValueError(f"max_owner_turns must be >= 1, got {max_owner_turns!r}")
 
         self.max_compactions = max_compactions
         self.max_owner_turns = max_owner_turns
         self.blocked_tools = blocked_tools
-        self.allowed_handoff_basenames = frozenset(name.lower() for name in allowed_handoff_basenames)
+        self.allowed_handoff_basenames = frozenset(
+            name.lower() for name in allowed_handoff_basenames
+        )
+        self.handoff_eligible_tools = handoff_eligible_tools
 
     def should_rotate(self, metrics: SessionMetrics) -> bool:
         return (
@@ -205,12 +224,19 @@ class SessionCircuitBreaker:
                 real_owner_turns=metrics.real_owner_turns,
             )
 
-        if target_path and self.allowed_handoff_basenames:
+        if (
+            tool_name in self.handoff_eligible_tools
+            and target_path
+            and self.allowed_handoff_basenames
+        ):
             base = os.path.basename(target_path).lower()
             if base in self.allowed_handoff_basenames:
                 return HookDecision.allow(
                     rule="session_circuit_breaker",
-                    reason=f"Explicit handoff state file ({os.path.basename(target_path)}) allowed for rotation",
+                    reason=(
+                        f"Explicit handoff state file ({os.path.basename(target_path)}) "
+                        "allowed for rotation"
+                    ),
                     rotation_due=True,
                 )
 

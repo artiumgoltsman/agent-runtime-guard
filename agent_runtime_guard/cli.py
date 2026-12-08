@@ -37,7 +37,7 @@ def _git(cwd: Path, *args: str) -> None:
 
 def run_demo() -> int:
     """Execute a live self-contained demonstration of every runtime guard."""
-    print("agent-runtime-guard · Deterministic Multi-Agent Governance Demo")
+    print("agent-runtime-guard | Deterministic Multi-Agent Governance Demo")
     print("=" * 64)
 
     with tempfile.TemporaryDirectory(prefix="arg_demo_") as tmp:
@@ -48,7 +48,6 @@ def run_demo() -> int:
         main_repo.mkdir()
         sibling_repo.mkdir()
 
-        # Initialize real git repositories and a linked worktree
         for repo in (main_repo, sibling_repo):
             _git(repo, "init")
             _git(repo, "config", "user.email", "demo@example.invalid")
@@ -62,10 +61,13 @@ def run_demo() -> int:
         # 1. Worktree .git/commondir resolution
         wt_resolved = resolve_repo_root(worktree_dir)
         main_resolved = resolve_repo_root(main_repo)
-        print(f"[1/5] .git/commondir resolution")
+        print("[1/5] .git/commondir resolution")
         print(f"      worktree -> {wt_resolved}")
         print(f"      main     -> {main_resolved}")
-        print(f"      match    -> {os.path.normcase(str(wt_resolved)) == os.path.normcase(str(main_resolved))}")
+        print(
+            "      match    -> "
+            f"{os.path.normcase(str(wt_resolved)) == os.path.normcase(str(main_resolved))}"
+        )
 
         cfg = GuardConfig(
             workspace_root=str(worktree_dir),
@@ -74,31 +76,34 @@ def run_demo() -> int:
 
         # 2. Nominal scoped edit vs sibling-repo escape
         nominal = evaluate_pre_tool_use(
-            {"tool": "edit_file", "path": str(worktree_dir / "README.md")},
+            {"tool": "edit_file", "path": "README.md"},
             cfg,
         )
         escape = evaluate_pre_tool_use(
             {"tool": "edit_file", "path": str(sibling_repo / "README.md")},
             cfg,
         )
-        print(f"[2/5] Workspace & worktree isolation")
+        print("[2/5] Workspace & worktree isolation")
         print(f"      scoped edit   -> {nominal.decision.upper()} ({nominal.reason})")
         print(f"      sibling write -> {escape.decision.upper()} ({escape.reason})")
 
-        # 3. Zero-Media-Poisoning
+        # 3. Zero-Media-Poisoning (TypeScript .ts allowed, MPEG-TS .ts and >2MB .bin denied)
+        ts_src = worktree_dir / "shader.ts"
+        ts_src.write_text("export const dt: number = 1 / 60;\n", encoding="utf-8")
+        mpeg_ts = worktree_dir / "broadcast.ts"
+        mpeg_ts.write_bytes(
+            b"\x47" + b"\x00" * 187 + b"\x47" + b"\x00" * 187 + b"\x47" + b"\x00" * 187
+        )
         big_bin = worktree_dir / "weights.bin"
         big_bin.write_bytes(b"\x00" * 2_000_001)
-        mp4_verdict = evaluate_pre_tool_use(
-            {"tool": "read_file", "path": str(worktree_dir / "render_preview.mp4")},
-            cfg,
-        )
-        bin_verdict = evaluate_pre_tool_use(
-            {"tool": "read_file", "path": str(big_bin)},
-            cfg,
-        )
-        print(f"[3/5] Zero-Media-Poisoning guard")
-        print(f"      .mp4 read     -> {mp4_verdict.decision.upper()} ({mp4_verdict.reason})")
-        print(f"      >2MB .bin     -> {bin_verdict.decision.upper()} ({bin_verdict.reason})")
+
+        ts_verdict = evaluate_pre_tool_use({"tool": "read_file", "path": str(ts_src)}, cfg)
+        mpeg_verdict = evaluate_pre_tool_use({"tool": "read_file", "path": str(mpeg_ts)}, cfg)
+        bin_verdict = evaluate_pre_tool_use({"tool": "read_file", "path": str(big_bin)}, cfg)
+        print("[3/5] Zero-Media-Poisoning guard")
+        print(f"      TypeScript .ts -> {ts_verdict.decision.upper()} ({ts_verdict.reason})")
+        print(f"      MPEG-TS .ts    -> {mpeg_verdict.decision.upper()} ({mpeg_verdict.reason})")
+        print(f"      >2MB .bin      -> {bin_verdict.decision.upper()} ({bin_verdict.reason})")
 
         # 4. Transcript JSONL inspection + compaction breaker (filtering async wakeups)
         transcript = root / "transcript_full.jsonl"
@@ -126,7 +131,7 @@ def run_demo() -> int:
             },
             cfg,
         )
-        print(f"[4/5] Compaction / Turn-25 circuit breaker")
+        print("[4/5] Compaction / Turn-25 circuit breaker")
         print(
             f"      metrics       -> compactions={metrics.compaction_count}, "
             f"real_owner_turns={metrics.real_owner_turns}, "
@@ -141,9 +146,15 @@ def run_demo() -> int:
         t1 = cache.prepare_injection("sess-01", contract, compaction_epoch=0)
         t2 = cache.prepare_injection("sess-01", contract, compaction_epoch=0)
         t3 = cache.prepare_injection("sess-01", contract, compaction_epoch=1)
-        print(f"[5/5] SHA-256 delta contract cache")
-        print(f"      turn 1 (epoch 0) -> inject={t1.inject} ({t1.reason}, sha256={t1.sha256[:12]}...)")
-        print(f"      turn 2 (epoch 0) -> inject={t2.inject} ({t2.reason}, saved_chars={t2.saved_chars})")
+        print("[5/5] SHA-256 delta contract cache")
+        print(
+            f"      turn 1 (epoch 0) -> inject={t1.inject} "
+            f"({t1.reason}, sha256={t1.sha256[:12]}...)"
+        )
+        print(
+            f"      turn 2 (epoch 0) -> inject={t2.inject} "
+            f"({t2.reason}, saved_chars={t2.saved_chars})"
+        )
         print(f"      turn 3 (epoch 1) -> inject={t3.inject} ({t3.reason})")
 
     print("=" * 64)
@@ -202,12 +213,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         event = json.loads(raw)
     except json.JSONDecodeError as exc:
-        err = {"decision": "deny", "rule": "invalid_event_json", "reason": f"Malformed hook JSON: {exc}"}
+        err = {
+            "decision": "deny",
+            "rule": "invalid_event_json",
+            "reason": f"Malformed hook JSON: {exc}",
+        }
         print(json.dumps(err))
         return 2 if args.fail_exit_code else 0
 
     if not isinstance(event, dict):
-        err = {"decision": "deny", "rule": "invalid_event_json", "reason": "Hook JSON payload must be an object"}
+        err = {
+            "decision": "deny",
+            "rule": "invalid_event_json",
+            "reason": "Hook JSON payload must be an object",
+        }
         print(json.dumps(err))
         return 2 if args.fail_exit_code else 0
 

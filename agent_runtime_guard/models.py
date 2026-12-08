@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+Decision = Literal["allow", "deny"]
 
 
 @dataclass(frozen=True)
 class HookDecision:
     """Structured allow/deny verdict returned by runtime guard checks."""
 
-    decision: str
+    decision: Decision
     rule: str
     reason: str
     details: dict[str, Any] = field(default_factory=dict)

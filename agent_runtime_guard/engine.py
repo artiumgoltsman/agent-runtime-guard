@@ -15,7 +15,7 @@ from .session import (
     SessionMetrics,
     inspect_transcript_jsonl,
 )
-from .worktree import check_workspace_isolation
+from .worktree import _canonical_path, check_workspace_isolation
 
 WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "delete_file"})
 
@@ -31,37 +31,98 @@ class GuardConfig:
     allowed_handoff_basenames: frozenset[str] = field(default_factory=frozenset)
 
 
+def _parse_int_metric(sess: dict[str, Any], key: str) -> int:
+    raw = sess.get(key, 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"session.{key} must be an integer, got {raw!r}")
+    return raw
+
+
 def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDecision:
     """Evaluate a PreToolUse JSON event deterministically and fail-closed."""
-    tool = str(event.get("tool") or "").strip()
-    target_path = event.get("path")
-    path_str = str(target_path) if target_path else ""
+    raw_tool = event.get("tool")
+    tool = raw_tool.strip() if isinstance(raw_tool, str) else ""
+    if not tool:
+        return HookDecision.deny(
+            rule="invalid_event",
+            reason="PRE-TOOL-USE: missing or empty 'tool' name denied (fail-closed)",
+        )
+
+    raw_path = event.get("path")
+    path_str = raw_path.strip() if isinstance(raw_path, str) else ""
 
     # 1. Media / large binary poisoning lock on read_file
     if tool == "read_file" and path_str:
-        media_verdict = check_media_poisoning(path_str, max_binary_bytes=config.max_binary_bytes)
+        resolved_read = _canonical_path(path_str, base_root=config.workspace_root)
+        media_verdict = check_media_poisoning(
+            resolved_read,
+            max_binary_bytes=config.max_binary_bytes,
+        )
         if not media_verdict.allowed:
             return media_verdict
 
-    # 2. Canonical realpath + .git/commondir worktree isolation on mutating file tools
-    if tool in WRITE_TOOLS and path_str:
+    # 2. Canonical realpath + .git/commondir worktree isolation on mutating tools (fail-closed)
+    if tool in WRITE_TOOLS:
+        if not path_str:
+            return HookDecision.deny(
+                rule="workspace_isolation",
+                reason=f"WORKSPACE-ISOLATION: mutating tool '{tool}' missing 'path' (fail-closed)",
+                tool=tool,
+            )
         iso_verdict = check_workspace_isolation(path_str, config.workspace_root)
         if not iso_verdict.allowed:
             return iso_verdict
 
-    # 3. Transcript JSONL compaction & turn-25 circuit breaker
+    if tool == "run_command":
+        raw_cwd = event.get("cwd") or event.get("path")
+        cwd_str = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+        if cwd_str:
+            cwd_verdict = check_workspace_isolation(cwd_str, config.workspace_root)
+            if not cwd_verdict.allowed:
+                return cwd_verdict
+
+    # 3. Transcript JSONL compaction & turn-25 breaker (fail-closed on unreadable transcript)
     metrics: SessionMetrics | None = None
     transcript_path = event.get("transcript_path")
-    if transcript_path and os.path.isfile(str(transcript_path)):
-        metrics = inspect_transcript_jsonl(str(transcript_path))
-    elif isinstance(event.get("session"), dict):
+    if transcript_path is not None and str(transcript_path).strip():
+        tpath = str(transcript_path).strip()
+        if not os.path.isfile(tpath):
+            return HookDecision.deny(
+                rule="session_circuit_breaker",
+                reason=(
+                    f"COMPACTION/TURN BREAKER: transcript_path not found ({tpath}) (fail-closed)"
+                ),
+                transcript_path=tpath,
+            )
+        try:
+            metrics = inspect_transcript_jsonl(tpath)
+        except OSError as exc:
+            return HookDecision.deny(
+                rule="session_circuit_breaker",
+                reason=(
+                    f"COMPACTION/TURN BREAKER: unable to read transcript_path ({exc}) (fail-closed)"
+                ),
+                transcript_path=tpath,
+            )
+    elif "session" in event and event["session"] is not None:
         sess = event["session"]
-        metrics = SessionMetrics(
-            compaction_count=int(sess.get("compaction_count", 0)),
-            real_owner_turns=int(sess.get("real_owner_turns", 0)),
-            filtered_async_wakeups=int(sess.get("filtered_async_wakeups", 0)),
-            total_records=int(sess.get("total_records", 0)),
-        )
+        if not isinstance(sess, dict):
+            return HookDecision.deny(
+                rule="invalid_session_metrics",
+                reason="COMPACTION/TURN BREAKER: 'session' payload must be an object (fail-closed)",
+            )
+        try:
+            metrics = SessionMetrics(
+                compaction_count=_parse_int_metric(sess, "compaction_count"),
+                real_owner_turns=_parse_int_metric(sess, "real_owner_turns"),
+                filtered_async_wakeups=_parse_int_metric(sess, "filtered_async_wakeups"),
+                total_records=_parse_int_metric(sess, "total_records"),
+            )
+        except ValueError as exc:
+            return HookDecision.deny(
+                rule="invalid_session_metrics",
+                reason=f"COMPACTION/TURN BREAKER: invalid session metrics ({exc}) (fail-closed)",
+            )
 
     if metrics is not None:
         breaker = SessionCircuitBreaker(
@@ -75,5 +136,5 @@ def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDec
 
     return HookDecision.allow(
         rule="pre_tool_use",
-        reason=f"Tool '{tool or 'unknown'}' passed all deterministic runtime guards",
+        reason=f"Tool '{tool}' passed all deterministic runtime guards",
     )

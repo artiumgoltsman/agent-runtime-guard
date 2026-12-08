@@ -1,9 +1,11 @@
 """Worktree-aware canonical repository root resolution and workspace isolation.
 
 Git linked worktrees store a ``.git`` *file* containing ``gitdir: <path>``
-pointing into ``<main-repo>/.git/worktrees/<name>``. Walking ``commondir``
-inside that gitdir resolves the true canonical repository root in pure stdlib
-without spawning a ``git`` subprocess.
+pointing into ``<main-repo>/.git/worktrees/<name>``, with a ``commondir`` file
+referencing the shared ``.git`` directory. Walking ``commondir`` resolves the
+canonical main repository root in pure stdlib without spawning ``git``, while
+submodule ``.git`` files (which lack ``commondir``) resolve cleanly to their own
+working tree root.
 """
 
 from __future__ import annotations
@@ -14,14 +16,23 @@ from pathlib import Path
 from .models import HookDecision
 
 
-def _canonical_path(path: str | os.PathLike[str]) -> str:
-    """Resolve symlinks even when the leaf file/directory does not yet exist."""
-    raw = os.fspath(path)
-    expanded = os.path.abspath(os.path.expanduser(raw))
+def _canonical_path(
+    path: str | os.PathLike[str],
+    *,
+    base_root: str | os.PathLike[str] | None = None,
+) -> str:
+    """Resolve symlinks even when the leaf file or directory does not yet exist.
+
+    When ``path`` is relative and ``base_root`` is supplied, resolution is anchored
+    to ``base_root`` rather than the hook subprocess's current working directory.
+    """
+    raw = os.path.expanduser(os.fspath(path))
+    if base_root is not None and not os.path.isabs(raw):
+        raw = os.path.join(os.fspath(base_root), raw)
+    expanded = os.path.abspath(raw)
     if os.path.exists(expanded):
         return os.path.realpath(expanded)
 
-    # Walk up until we find an existing ancestor, resolve symlinks on it, then re-attach suffix.
     parts: list[str] = []
     cur = expanded
     while True:
@@ -47,7 +58,7 @@ def _is_within_directory(target_real: str, root_real: str) -> bool:
 
 
 def resolve_repo_root(start_path: str | os.PathLike[str]) -> str | None:
-    """Resolve canonical main repository root across standard ``.git`` dirs and linked worktrees.
+    """Resolve canonical repository root across standard ``.git`` dirs, worktrees, and submodules.
 
     Returns ``None`` if ``start_path`` is not inside any Git repository.
     """
@@ -89,10 +100,10 @@ def resolve_repo_root(start_path: str | os.PathLike[str]) -> str | None:
                     if os.path.isabs(raw_common)
                     else os.path.normpath(os.path.join(gitdir, raw_common))
                 )
-            else:
-                common = gitdir
+                return os.path.realpath(os.path.dirname(common))
 
-            return os.path.realpath(os.path.dirname(common))
+            # Submodule or separate-git-dir layout: the working tree root is `cur`.
+            return os.path.realpath(cur)
 
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -104,15 +115,30 @@ def check_workspace_isolation(
     target_path: str | os.PathLike[str],
     workspace_root: str | os.PathLike[str],
 ) -> HookDecision:
-    """Enforce canonical realpath and Git worktree repository boundaries.
+    """Enforce canonical realpath and Git worktree repository boundaries (fail-closed).
 
     Denies:
-    1. Any target escaping ``workspace_root`` (including ``..`` traversal and symlinks).
-    2. Any target resolving to a different canonical Git repository root than
-       ``workspace_root`` (preventing sibling-repo blast-radius bleed).
+    1. Empty target paths or empty workspace roots.
+    2. Any target escaping ``workspace_root`` (including ``..`` traversal and symlinks).
+    3. Any target resolving to a different canonical Git repository root than
+       ``workspace_root`` (preventing sibling-repo and nested-repo blast-radius bleed).
     """
-    ws_real = _canonical_path(workspace_root)
-    target_real = _canonical_path(target_path)
+    raw_target = os.fspath(target_path).strip()
+    raw_ws = os.fspath(workspace_root).strip()
+    if not raw_ws:
+        return HookDecision.deny(
+            rule="workspace_isolation",
+            reason="WORKSPACE-ISOLATION: empty workspace_root denied (fail-closed)",
+        )
+    if not raw_target:
+        return HookDecision.deny(
+            rule="workspace_isolation",
+            reason="WORKSPACE-ISOLATION: empty target path denied (fail-closed)",
+            workspace_root=raw_ws,
+        )
+
+    ws_real = _canonical_path(raw_ws)
+    target_real = _canonical_path(raw_target, base_root=ws_real)
 
     ws_repo = resolve_repo_root(ws_real)
     target_repo = resolve_repo_root(target_real)

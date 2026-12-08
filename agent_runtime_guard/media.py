@@ -7,6 +7,7 @@ import os
 from .models import HookDecision
 
 DEFAULT_MAX_BINARY_BYTES: int = 2_000_000
+AMBIGUOUS_TS_EXTENSION: str = ".ts"
 
 AV_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -18,8 +19,9 @@ AV_EXTENSIONS: frozenset[str] = frozenset(
         ".m4v",
         ".wmv",
         ".flv",
-        ".ts",
         ".mts",
+        ".m2ts",
+        ".3gp",
         ".mp3",
         ".wav",
         ".flac",
@@ -87,18 +89,46 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 
+def _sniff_mpeg_ts_binary(path: str) -> bool:
+    """Distinguish binary MPEG-2 Transport Stream (.ts) packets from TypeScript source files.
+
+    MPEG-TS uses 188-byte packets starting with sync byte ``0x47`` (or 192-byte BDAV
+    packets with sync byte at offset 4). Any NUL byte in the leading 4 KiB also
+    identifies a binary stream rather than UTF-8 TypeScript source.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+
+    if not head:
+        return False
+
+    # Standard 188-byte MPEG-TS packet sync cadence (0, 188, 376)
+    if len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47:
+        return True
+
+    # 192-byte timestamped M2TS packet sync cadence (4, 196, 388)
+    if len(head) >= 389 and head[4] == 0x47 and head[196] == 0x47 and head[388] == 0x47:
+        return True
+
+    return b"\x00" in head
+
+
 def check_media_poisoning(
     path: str | os.PathLike[str],
     max_binary_bytes: int = DEFAULT_MAX_BINARY_BYTES,
 ) -> HookDecision:
     """Deny A/V files and non-text binaries larger than ``max_binary_bytes`` from ``read_file``.
 
-    Audio/video files are blocked unconditionally regardless of file size or
-    existence on disk because reading media streams directly into orchestrator
-    context exhausts token budgets and triggers premature compaction.
+    Unambiguous audio/video extensions are blocked unconditionally regardless of file
+    size or existence on disk. Ambiguous ``.ts`` files are sniffed for MPEG-2 Transport
+    Stream packet sync bytes (``0x47``) or NUL bytes so TypeScript source files remain
+    allowed while binary transport streams are blocked.
     """
-    if max_binary_bytes < 0:
-        raise ValueError(f"max_binary_bytes must be non-negative, got {max_binary_bytes!r}")
+    if isinstance(max_binary_bytes, bool) or max_binary_bytes < 0:
+        raise ValueError(f"max_binary_bytes must be a non-negative int, got {max_binary_bytes!r}")
 
     raw_path = os.fspath(path)
     ext = os.path.splitext(raw_path)[1].lower()
@@ -106,13 +136,39 @@ def check_media_poisoning(
     if ext in AV_EXTENSIONS:
         return HookDecision.deny(
             rule="zero_media_poisoning",
-            reason=f"ZERO-MEDIA-POISONING: A/V file ({ext}) denied; route to isolated media watcher",
+            reason=(
+                f"ZERO-MEDIA-POISONING: A/V file ({ext}) denied; route to isolated media watcher"
+            ),
             path=raw_path,
             extension=ext,
         )
 
+    if (
+        ext == AMBIGUOUS_TS_EXTENSION
+        and os.path.isfile(raw_path)
+        and _sniff_mpeg_ts_binary(raw_path)
+    ):
+        return HookDecision.deny(
+            rule="zero_media_poisoning",
+            reason=(
+                "ZERO-MEDIA-POISONING: MPEG-TS binary stream (.ts) denied; "
+                "route to isolated media watcher"
+            ),
+            path=raw_path,
+            extension=ext,
+            detected="mpeg_ts_binary",
+        )
+
     if ext not in TEXT_EXTENSIONS and os.path.isfile(raw_path):
-        size_bytes = os.path.getsize(raw_path)
+        try:
+            size_bytes = os.path.getsize(raw_path)
+        except OSError as exc:
+            return HookDecision.deny(
+                rule="zero_media_poisoning",
+                reason=f"ZERO-MEDIA-POISONING: unable to stat binary file ({exc})",
+                path=raw_path,
+                extension=ext,
+            )
         if size_bytes > max_binary_bytes:
             return HookDecision.deny(
                 rule="zero_media_poisoning",
