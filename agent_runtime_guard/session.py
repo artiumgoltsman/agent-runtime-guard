@@ -49,6 +49,7 @@ _ASYNC_PREFIXES: tuple[str, ...] = (
     "[background_task]",
     "[subagent_notification]",
     "<system_notification>",
+    "<system-reminder>",
     "[scheduled_trigger]",
     "[delegate_message]",
 )

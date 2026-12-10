@@ -369,6 +369,13 @@ def main(argv: list[str] | None = None) -> int:
 
     raw = sys.stdin.read().strip()
     if not raw:
+        if args.format == "claude-code":
+            return _emit_error(
+                "invalid_event_json",
+                "Empty hook JSON payload denied (fail-closed)",
+                output_format="claude-code",
+                fail_exit_code=True,
+            )
         parser.print_help(sys.stderr)
         return 1
 

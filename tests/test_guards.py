@@ -775,6 +775,17 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
                     "message": {"role": "user", "content": "System hook note"},
                 }
             ),
+            # Harness-injected <system-reminder> user record must NOT count as owner turn
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "u-rem",
+                    "message": {
+                        "role": "user",
+                        "content": "<system-reminder>\nContext refresh\n</system-reminder>",
+                    },
+                }
+            ),
             json.dumps(
                 {
                     "type": "user",
@@ -795,7 +806,7 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
 
         metrics = inspect_transcript_jsonl(tr)
         self.assertEqual(metrics.real_owner_turns, 2)
-        self.assertEqual(metrics.filtered_async_wakeups, 3)
+        self.assertEqual(metrics.filtered_async_wakeups, 4)
         self.assertEqual(metrics.compaction_count, 1)
 
         # Verify Claude Code PreToolUse Write is blocked once compact_boundary occurred
@@ -829,6 +840,21 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
         self.assertEqual(rc_ag, 0)
         self.assertEqual(err_ag, "")
         self.assertEqual(p_ag, {"decision": "deny", "reason": "blocked"})
+
+        # Empty stdin in explicit claude-code format must fail closed with exit 2
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO("")),
+            patch("sys.stdout", stdout_buf),
+            patch("sys.stderr", stderr_buf),
+        ):
+            rc_empty = cli_main(["--workspace", str(self.ws), "--format", "claude-code"])
+        self.assertEqual(rc_empty, 2)
+        self.assertEqual(
+            json.loads(stdout_buf.getvalue())["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+        )
 
 
 if __name__ == "__main__":
