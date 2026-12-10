@@ -8,6 +8,12 @@ Enforces invariants mechanically instead of relying on prompt prose:
 - Concurrency-safe SHA-256 delta-only contract injection cache (0 redundant tokens on steady turns)
 """
 
+from .adapters import (
+    HarnessFormat,
+    detect_harness_format,
+    format_hook_output,
+    normalize_hook_event,
+)
 from .delta_cache import DeltaContractCache, DeltaInjectionResult
 from .engine import WRITE_TOOLS, GuardConfig, evaluate_pre_tool_use
 from .media import (
@@ -27,6 +33,7 @@ from .session import (
     SessionMetrics,
     inspect_transcript_jsonl,
 )
+from .shell_guard import check_shell_command
 from .worktree import check_workspace_isolation, resolve_repo_root
 
 __all__ = [
@@ -43,14 +50,19 @@ __all__ = [
     "DeltaContractCache",
     "DeltaInjectionResult",
     "GuardConfig",
+    "HarnessFormat",
     "HookDecision",
     "SessionCircuitBreaker",
     "SessionMetrics",
     "check_media_poisoning",
+    "check_shell_command",
     "check_workspace_isolation",
+    "detect_harness_format",
     "evaluate_pre_tool_use",
+    "format_hook_output",
     "inspect_transcript_jsonl",
+    "normalize_hook_event",
     "resolve_repo_root",
 ]
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

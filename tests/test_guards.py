@@ -20,9 +20,13 @@ from agent_runtime_guard import (
     SessionCircuitBreaker,
     SessionMetrics,
     check_media_poisoning,
+    check_shell_command,
     check_workspace_isolation,
+    detect_harness_format,
     evaluate_pre_tool_use,
+    format_hook_output,
     inspect_transcript_jsonl,
+    normalize_hook_event,
     resolve_repo_root,
 )
 from agent_runtime_guard.cli import main as cli_main
@@ -418,6 +422,305 @@ class EngineAndCliTests(unittest.TestCase):
             "All 5 deterministic runtime governance invariants verified.",
             stdout_buf.getvalue(),
         )
+
+
+class MultiHarnessAndShellGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="arg_v03_")
+        self.base = Path(self._tmp.name)
+        self.ws = self.base / "workspace"
+        self.sibling = self.base / "sibling-repo"
+        self.ws.mkdir()
+        self.sibling.mkdir()
+        for repo in (self.ws, self.sibling):
+            _run_git(repo, "init")
+            _run_git(repo, "config", "user.email", "test@example.invalid")
+            _run_git(repo, "config", "user.name", "Test Suite")
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "init")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_claude_code_pretooluse_payloads_and_exit_2_contract(self) -> None:
+        # Recorded official Claude Code PreToolUse payloads: Write, Edit, Read, Bash, unknown tool
+        claude_write_escape = {
+            "session_id": "cc-sess-01",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": str(self.sibling / "leak.py"),
+                "content": "print('escape')\n",
+            },
+        }
+        norm, fmt = normalize_hook_event(claude_write_escape)
+        self.assertEqual(fmt, "claude-code")
+        self.assertEqual(norm["tool"], "write_file")
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(claude_write_escape))),
+            patch("sys.stdout", stdout_buf),
+            patch("sys.stderr", stderr_buf),
+        ):
+            rc = cli_main(["--workspace", str(self.ws)])
+        # Claude Code deny MUST exit 2 + stderr + hookSpecificOutput.permissionDecision == "deny"
+        self.assertEqual(rc, 2)
+        out = json.loads(stdout_buf.getvalue())
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("sibling git repository", stderr_buf.getvalue())
+
+        # Claude Code Read on .mp4 -> denied with exit 2
+        claude_read_av = {
+            "session_id": "cc-sess-01",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Read",
+            "tool_input": {"file_path": str(self.ws / "preview.mp4")},
+        }
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(claude_read_av))),
+            patch("sys.stdout", stdout_buf),
+            patch("sys.stderr", stderr_buf),
+        ):
+            rc = cli_main(["--workspace", str(self.ws)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(
+            json.loads(stdout_buf.getvalue())["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+        )
+
+        # Claude Code MultiEdit inside workspace -> allowed with exit 0
+        claude_edit_ok = {
+            "session_id": "cc-sess-01",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "MultiEdit",
+            "tool_input": {"file_path": str(self.ws / "app.py"), "edits": []},
+        }
+        stdout_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(claude_edit_ok))),
+            patch("sys.stdout", stdout_buf),
+        ):
+            rc = cli_main(["--workspace", str(self.ws)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(stdout_buf.getvalue())["hookSpecificOutput"]["permissionDecision"],
+            "allow",
+        )
+
+        # Unknown Claude Code tool (e.g. WebFetch) keeps explicit name and safe allow default
+        claude_unknown = {
+            "session_id": "cc-sess-01",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "WebFetch",
+            "tool_input": {"url": "https://example.com"},
+        }
+        norm_u, fmt_u = normalize_hook_event(claude_unknown)
+        self.assertEqual(fmt_u, "claude-code")
+        self.assertEqual(norm_u["tool"], "WebFetch")
+        self.assertTrue(evaluate_pre_tool_use(claude_unknown, GuardConfig(str(self.ws))).allowed)
+
+    def test_antigravity_recorded_pretooluse_payloads_and_handoff_flags(self) -> None:
+        transcript = self.base / "transcript_full.jsonl"
+        transcript.write_text(
+            json.dumps({"role": "user", "content": "Do task"})
+            + "\n"
+            + json.dumps({"type": "compaction", "summary": "compacted"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Recorded Antigravity PreToolUse payload (write_file blocked under compaction)
+        ag_write_code = {
+            "hookEventName": "PreToolUse",
+            "transcriptPath": str(transcript),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(self.ws / "app.py"), "Content": "x = 2\n"},
+            },
+        }
+        self.assertEqual(detect_harness_format(ag_write_code), "antigravity")
+        stdout_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(ag_write_code))),
+            patch("sys.stdout", stdout_buf),
+        ):
+            rc = cli_main(
+                [
+                    "--workspace",
+                    str(self.ws),
+                    "--handoff-file",
+                    "CAREER_STATE.md",
+                    "--handoff-file",
+                    "ACTIVE_THREAD.txt",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = json.loads(stdout_buf.getvalue())
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("COMPACTION/TURN BREAKER", out["reason"])
+
+        # Same compacted session writing allowed --handoff-file CAREER_STATE.md -> allow
+        ag_write_handoff = {
+            "hookEventName": "PreToolUse",
+            "transcriptPath": str(transcript),
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(self.ws / "CAREER_STATE.md"), "Content": "state\n"},
+            },
+        }
+        stdout_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(ag_write_handoff))),
+            patch("sys.stdout", stdout_buf),
+        ):
+            rc = cli_main(
+                [
+                    "--workspace",
+                    str(self.ws),
+                    "--handoff-file",
+                    "CAREER_STATE.md",
+                    "--handoff-file",
+                    "ACTIVE_THREAD.txt",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stdout_buf.getvalue())["decision"], "allow")
+
+    def test_best_effort_static_shell_guard_blocks_escapes_and_allows_reads(self) -> None:
+        for bad_cmd in (
+            f"echo leak > {self.sibling / 'out.txt'}",
+            f"echo leak >> '{self.sibling / 'out.txt'}'",
+            f"Set-Content -Path '{self.sibling / 'out.txt'}' -Value 'x'",
+            f"Out-File -FilePath '{self.sibling / 'out.txt'}'",
+            f"rm -rf {self.sibling / 'app.py'}",
+            f"mv app.py {self.sibling / 'moved.py'}",
+            f"cp app.py {self.sibling / 'copied.py'}",
+            f"git -C '{self.sibling}' commit -m 'escape'",
+            f"git -C '{self.sibling}' reset --hard HEAD",
+            "echo x > ../sibling-repo/escape.txt",
+        ):
+            verdict = check_shell_command(bad_cmd, str(self.ws))
+            self.assertFalse(verdict.allowed, f"Expected shell guard to deny: {bad_cmd}")
+            self.assertEqual(verdict.rule, "shell_workspace_guard")
+
+        # Also verify via Claude Code Bash PreToolUse event end-to-end
+        bash_escape = {
+            "session_id": "cc-shell",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": f"git -C '{self.sibling}' add -A"},
+        }
+        res_bash = evaluate_pre_tool_use(bash_escape, GuardConfig(str(self.ws)))
+        self.assertFalse(res_bash.allowed)
+        self.assertEqual(res_bash.rule, "shell_workspace_guard")
+
+        # Clean local writes and cross-repo read-only commands stay allowed
+        for ok_cmd in (
+            f"git -C '{self.sibling}' status -sb",
+            f"git -C '{self.sibling}' log -n 5 --oneline",
+            f"cat '{self.sibling / 'app.py'}'",
+            "echo ok > local_artifact.txt",
+            "pytest -q",
+        ):
+            verdict = check_shell_command(ok_cmd, str(self.ws))
+            self.assertTrue(verdict.allowed, f"Expected shell guard to allow: {ok_cmd}")
+
+    def test_cli_pre_invocation_delta_contract_cache(self) -> None:
+        cache_file = self.base / "delta_cache.json"
+        contract_file = self.ws / "AGENTS.md"
+        contract_file.write_text("RULE 1: Workspace lock.\nRULE 2: Zero media.\n", encoding="utf-8")
+        transcript = self.base / "tr.jsonl"
+        first_line = json.dumps({"role": "user", "content": "hi"}) + "\n"
+        transcript.write_text(first_line, encoding="utf-8")
+
+        # Turn 1 -> inject=True
+        out1 = io.StringIO()
+        with patch("sys.stdout", out1):
+            rc1 = cli_main(
+                [
+                    "pre-invocation",
+                    "--delta-cache-file",
+                    str(cache_file),
+                    "--contract-file",
+                    str(contract_file),
+                    "--session-id",
+                    "sess-cli-1",
+                    "--transcript-path",
+                    str(transcript),
+                ]
+            )
+        self.assertEqual(rc1, 0)
+        d1 = json.loads(out1.getvalue())
+        self.assertTrue(d1["inject"])
+        self.assertEqual(d1["reason"], "initial_session_injection")
+
+        # Turn 2 unchanged -> inject=False (0 tokens)
+        out2 = io.StringIO()
+        with patch("sys.stdout", out2):
+            rc2 = cli_main(
+                [
+                    "--delta-cache-file",
+                    str(cache_file),
+                    "--contract-file",
+                    str(contract_file),
+                    "--session-id",
+                    "sess-cli-1",
+                    "--transcript-path",
+                    str(transcript),
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        d2 = json.loads(out2.getvalue())
+        self.assertFalse(d2["inject"])
+        self.assertEqual(d2["reason"], "unchanged_steady_turn")
+        self.assertGreater(d2["saved_chars"], 0)
+
+        # Compaction occurs in transcript -> inject=True again
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "compaction"}) + "\n")
+        out3 = io.StringIO()
+        with patch("sys.stdout", out3):
+            rc3 = cli_main(
+                [
+                    "pre-invocation",
+                    "--delta-cache-file",
+                    str(cache_file),
+                    "--contract-file",
+                    str(contract_file),
+                    "--session-id",
+                    "sess-cli-1",
+                    "--transcript-path",
+                    str(transcript),
+                ]
+            )
+        self.assertEqual(rc3, 0)
+        d3 = json.loads(out3.getvalue())
+        self.assertTrue(d3["inject"])
+        self.assertEqual(d3["reason"], "compaction_epoch_incremented")
+        self.assertEqual(d3["compaction_epoch"], 1)
+
+    def test_format_hook_output_contracts(self) -> None:
+        deny = {"decision": "deny", "rule": "r", "reason": "blocked"}
+        p_cc, rc_cc, err_cc = format_hook_output(deny, "claude-code")
+        self.assertEqual(rc_cc, 2)
+        self.assertEqual(err_cc, "blocked")
+        self.assertEqual(p_cc["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        p_ag, rc_ag, err_ag = format_hook_output(deny, "antigravity")
+        self.assertEqual(rc_ag, 0)
+        self.assertEqual(err_ag, "")
+        self.assertEqual(p_ag, {"decision": "deny", "reason": "blocked"})
 
 
 if __name__ == "__main__":
