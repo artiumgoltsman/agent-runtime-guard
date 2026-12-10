@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import os
 from typing import Any
 
+from .adapters import normalize_hook_event
 from .media import DEFAULT_MAX_BINARY_BYTES, check_media_poisoning
 from .models import HookDecision
 from .session import (
@@ -15,6 +16,7 @@ from .session import (
     SessionMetrics,
     inspect_transcript_jsonl,
 )
+from .shell_guard import check_shell_command
 from .worktree import _canonical_path, check_workspace_isolation
 
 WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "delete_file"})
@@ -39,8 +41,9 @@ def _parse_int_metric(sess: dict[str, Any], key: str) -> int:
 
 
 def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDecision:
-    """Evaluate a PreToolUse JSON event deterministically and fail-closed."""
-    raw_tool = event.get("tool")
+    """Evaluate a canonical, Claude Code, or Antigravity PreToolUse event (fail-closed)."""
+    norm_event, _ = normalize_hook_event(event)
+    raw_tool = norm_event.get("tool")
     tool = raw_tool.strip() if isinstance(raw_tool, str) else ""
     if not tool:
         return HookDecision.deny(
@@ -48,7 +51,7 @@ def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDec
             reason="PRE-TOOL-USE: missing or empty 'tool' name denied (fail-closed)",
         )
 
-    raw_path = event.get("path")
+    raw_path = norm_event.get("path")
     path_str = raw_path.strip() if isinstance(raw_path, str) else ""
 
     # 1. Media / large binary poisoning lock on read_file
@@ -74,16 +77,23 @@ def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDec
             return iso_verdict
 
     if tool == "run_command":
-        raw_cwd = event.get("cwd") or event.get("path")
+        raw_cwd = norm_event.get("cwd") or norm_event.get("path")
         cwd_str = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
         if cwd_str:
             cwd_verdict = check_workspace_isolation(cwd_str, config.workspace_root)
             if not cwd_verdict.allowed:
                 return cwd_verdict
 
+        raw_cmd = norm_event.get("command")
+        cmd_str = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
+        if cmd_str:
+            shell_verdict = check_shell_command(cmd_str, config.workspace_root)
+            if not shell_verdict.allowed:
+                return shell_verdict
+
     # 3. Transcript JSONL compaction & turn-25 breaker (fail-closed on unreadable transcript)
     metrics: SessionMetrics | None = None
-    transcript_path = event.get("transcript_path")
+    transcript_path = norm_event.get("transcript_path")
     if transcript_path is not None and str(transcript_path).strip():
         tpath = str(transcript_path).strip()
         if not os.path.isfile(tpath):
@@ -104,8 +114,8 @@ def evaluate_pre_tool_use(event: dict[str, Any], config: GuardConfig) -> HookDec
                 ),
                 transcript_path=tpath,
             )
-    elif "session" in event and event["session"] is not None:
-        sess = event["session"]
+    elif "session" in norm_event and norm_event["session"] is not None:
+        sess = norm_event["session"]
         if not isinstance(sess, dict):
             return HookDecision.deny(
                 rule="invalid_session_metrics",

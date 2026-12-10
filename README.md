@@ -1,6 +1,6 @@
 # agent-runtime-guard
 
-**Pure-stdlib deterministic multi-agent governance hooks: `.git/commondir` worktree isolation, Zero-Media-Poisoning, JSONL compaction/turn-25 circuit breaker, and SHA-256 delta contract caching.**
+**Pure-stdlib deterministic multi-agent governance hooks: multi-harness PreToolUse normalization (Canonical, Claude Code, Antigravity), `.git/commondir` worktree isolation, best-effort static shell guard, Zero-Media-Poisoning, JSONL compaction/turn-25 circuit breaker, and SHA-256 delta contract caching.**
 
 [![CI](https://github.com/artiumgoltsman/agent-runtime-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/artiumgoltsman/agent-runtime-guard/actions/workflows/ci.yml)
 [![Python 3.11-3.15](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](pyproject.toml)
@@ -16,9 +16,9 @@
 Prompt-level rules fail deterministically in long-running autonomous coding sessions. Adding longer Markdown charters does not prevent four recurring production failures:
 
 1. **Post-compaction amnesia:** Once an agent session crosses a context compaction boundary or runs past ~25 owner turns, soft instructions written in system prose silently decay.
-2. **Git worktree blast-radius bleed:** Linked Git worktrees store a `.git` *file* (`gitdir: ...`) instead of a `.git/` directory. Naive path checks and subagent scripts misresolve roots, allowing edits to leak into sibling repositories.
-3. **Media & binary context poisoning:** A single accidental `read_file` on a rendered `.mp4`, `.wav`, MPEG-TS transport stream, or multi-megabyte `.glb`/`.bin` artifact floods the orchestrator's context window and triggers immediate compaction.
-4. **Steady-turn contract bloat:** Re-injecting static governance contracts on every turn wastes thousands of tokens, while omitting re-injection after compaction leaves rules unloaded.
+2. **Git worktree blast-radius bleed:** Linked Git worktrees store a `.git` *file* (`gitdir: ...`) instead of a `.git/` directory. Naive path checks and subagent scripts misresolve roots, allowing edits or shell redirects to leak into sibling repositories.
+3. **Media & binary context poisoning:** A single accidental `read_file` / `Read` on a rendered `.mp4`, `.wav`, MPEG-TS transport stream, or multi-megabyte `.glb`/`.bin` artifact floods the orchestrator's context window and triggers immediate compaction.
+4. **Steady-turn contract bloat:** Re-injecting static governance contracts on every turn wastes context budget, while omitting re-injection after compaction leaves rules unloaded.
 
 ---
 
@@ -26,11 +26,12 @@ Prompt-level rules fail deterministically in long-running autonomous coding sess
 
 ```mermaid
 flowchart TD
-    EV["PreInvocation / PreToolUse JSON Event"] --> C1["01 DeltaContractCache<br/>SHA-256 keyed by (session_id, compaction_epoch)<br/>Atomic tempfile + os.replace persistence"]
-    EV --> C2["02 Zero-Media-Poisoning<br/>Blocks A/V extensions, MPEG-TS 0x47 magic bytes,<br/>and non-text binaries > 2 MB (allows TypeScript .ts)"]
-    EV --> C3["03 Worktree Isolation (Fail-Closed)<br/>Workspace-anchored realpath + .git/commondir walk<br/>Blocks sibling repos, submodules bleed, .. & symlinks"]
-    EV --> C4["04 Session Circuit Breaker<br/>Streams raw transcript_full.jsonl<br/>Filters async wakeups; locks mutations at compaction >= 1 or turn >= 25"]
-    C2 --> OUT["Deterministic JSON Verdict (allow / deny)"]
+    EV["PreInvocation / PreToolUse JSON Event<br/>(Canonical · Claude Code · Antigravity)"] --> NORM["00 Harness Normalizer<br/>Maps tool_name/tool_input & toolCall.name/args"]
+    NORM --> C1["01 DeltaContractCache (pre-invocation)<br/>SHA-256 keyed by (session_id, compaction_epoch)<br/>Atomic tempfile + os.replace persistence"]
+    NORM --> C2["02 Zero-Media-Poisoning<br/>Blocks A/V extensions, MPEG-TS 0x47 magic bytes,<br/>and non-text binaries > 2 MB (allows TypeScript .ts)"]
+    NORM --> C3["03 Worktree Isolation + Best-Effort Static Shell Guard<br/>Workspace-anchored realpath + .git/commondir walk<br/>Blocks sibling repos, .., symlinks & escaping shell writes"]
+    NORM --> C4["04 Session Circuit Breaker<br/>Streams raw transcript_full.jsonl<br/>Filters async wakeups; locks mutations at compaction >= 1 or turn >= 25"]
+    C2 --> OUT["Harness-Aware Output<br/>Claude Code: hookSpecificOutput + exit 2 on deny<br/>Antigravity / Canonical: JSON verdict"]
     C3 --> OUT
     C4 --> OUT
 ```
@@ -41,14 +42,15 @@ flowchart TD
 
 | Decision | Benefit | Trade-off |
 | --- | --- | --- |
-| **Pure Python stdlib (zero dependencies)** | Instant cold-start inside `PreToolUse` hooks; works under `python -I` isolated runtimes with zero `pip` fragility | No custom policy DSL; rules are written directly in auditable, typed Python |
+| **Pure Python stdlib (zero dependencies)** | Fast cold-start inside `PreToolUse` hooks; runs under `python -I` isolated mode with zero third-party install fragility | No custom policy DSL; rules live in auditable, typed Python |
+| **Multi-harness adapter (`--format auto\|canonical\|claude-code\|antigravity`)** | Accepts real Claude Code (`tool_name`/`tool_input` including `Bash` & `PowerShell`) and Antigravity (`toolCall.name`/`args`) payloads out of the box; in Claude Code mode emits silent `exit 0` on allow (preserving native user permission prompts) and `hookSpecificOutput.permissionDecision="deny"` + stderr + `exit 2` on deny so it never fails open | Unknown harness tool names stay preserved verbatim rather than being guessed as writes |
+| **Best-effort static shell guard (`run_command` / `Bash` / `PowerShell`)** | Catches common accidental escapes (`>`, `>>`, `cd ../x && ...`, single `&` separators, `~` home-dir paths, `Set-Content`/`Out-File`, `rm`/`mv`/`cp`, `git -C ../...` mutations) targeting outside `workspace_root` while allowing read-only inspection (`git -C ../sibling status`) | **Best-effort static inspection, NOT a kernel/OS sandbox.** Command wrappers (`sudo`, `env`), parenthesized subshells `(cd ../x && ...)`, dynamic `$VAR` path expansion, or arbitrary inline scripts require OS-level sandboxing or containers for hard security isolation |
 | **Direct `.git/commondir` walking** | Resolves linked worktrees, main repos, and submodules without spawning a `git` subprocess per tool call | Covers standard Git dirs, linked worktrees, and submodule `.git` files; custom `GIT_DIR` overrides require explicit config |
-| **Magic-byte sniffing on `.ts`** | Allows UTF-8 TypeScript source files while still blocking binary MPEG-2 Transport Stream (`.ts`) captures via `0x47` 188-byte packet sync cadence | Reads up to 4 KiB header on existing `.ts` files |
-| **Fail-closed on missing path / unreadable transcript** | Malformed or truncated hook payloads cannot silently bypass workspace locks or rotation breakers | Requires callers to pass valid `path` on write tools and readable `transcript_path` when supplied |
+| **Magic-byte sniffing on `.ts`** | Allows UTF-8 TypeScript source files while blocking binary MPEG-2 Transport Stream (`.ts`) captures via `0x47` 188-byte packet sync cadence | Reads up to 4 KiB header on existing `.ts` files |
 
 ---
 
-## 4. Quick Start & Hook Integration
+## 4. Quick Start & CLI Reference
 
 Zero third-party dependencies. Tested in CI on Linux and Windows across Python `3.11` through `3.15`:
 
@@ -60,27 +62,58 @@ python -X utf8 -m agent_runtime_guard --demo
 python -I -X utf8 -m unittest discover -s tests -t . -v
 ```
 
-### Pipe a Live `PreToolUse` Hook Event via Stdin
+### Pipe Live `PreToolUse` Events via Stdin
 
 ```bash
-echo '{"tool": "read_file", "path": "render_preview.mp4"}' | python -X utf8 -m agent_runtime_guard --workspace .
+# Canonical payload
+echo '{"tool": "read_file", "path": "render_preview.mp4"}' | python -I -X utf8 -m agent_runtime_guard --workspace .
+
+# Claude Code payload (auto-detected -> emits hookSpecificOutput + exit 2 on deny)
+echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf ../sibling/app.py"},"cwd":"."}' | python -I -X utf8 -m agent_runtime_guard --workspace .
+
+# Allow explicit handoff files during compaction rotation
+python -I -X utf8 -m agent_runtime_guard --workspace . --handoff-file SESSION_STATE.md --handoff-file ACTIVE_THREAD.txt
 ```
 
-```json
-{"decision": "deny", "rule": "zero_media_poisoning", "reason": "ZERO-MEDIA-POISONING: A/V file (.mp4) denied; route to isolated media watcher", "details": {"path": "/workspace/render_preview.mp4", "extension": ".mp4"}}
+### Run `PreInvocation` SHA-256 Delta Contract Cache
+
+```bash
+python -I -X utf8 -m agent_runtime_guard pre-invocation \
+  --delta-cache-file .cache/delta_state.json \
+  --contract-file AGENTS.md \
+  --session-id thread-42 \
+  --transcript-path .logs/transcript_full.jsonl
 ```
 
-### Example Agent Harness `hooks.json` Wiring
-
-Drop `agent-runtime-guard` behind any JSON-stdin `PreToolUse` hook runner (Claude Code, Antigravity, or custom orchestrators):
+### Claude Code `settings.json` Hook Wiring
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "read_file|write_file|edit_file|delete_file|run_command",
-        "command": "python -I -X utf8 -m agent_runtime_guard --workspace . --fail-exit-code"
+        "matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Task|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 -m agent_runtime_guard --workspace . --format claude-code --handoff-file SESSION_STATE.md"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### Antigravity Hook Wiring
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|write_file|edit_file|delete_file|run_command|delegate_task",
+        "command": "python -I -X utf8 -m agent_runtime_guard --workspace . --format antigravity --handoff-file CAREER_STATE.md --handoff-file ACTIVE_THREAD.txt"
       }
     ]
   }

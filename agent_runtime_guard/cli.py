@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 
+from .adapters import HarnessFormat, detect_harness_format, format_hook_output
 from .delta_cache import DeltaContractCache
 from .engine import GuardConfig, evaluate_pre_tool_use
 from .session import inspect_transcript_jsonl
@@ -162,7 +163,121 @@ def run_demo() -> int:
     return 0
 
 
+def _run_pre_invocation(
+    *,
+    delta_cache_file: str,
+    contract_file: str,
+    session_id: str,
+    compaction_epoch: int | None,
+    transcript_path: str | None,
+) -> int:
+    if not session_id.strip():
+        print(
+            json.dumps({"error": "--session-id is required for pre-invocation delta caching"}),
+            file=sys.stderr,
+        )
+        return 1
+    if not contract_file.strip() or not os.path.isfile(contract_file):
+        print(
+            json.dumps({"error": f"Contract file not found: {contract_file}"}),
+            file=sys.stderr,
+        )
+        return 1
+
+    epoch = compaction_epoch if compaction_epoch is not None else 0
+    if transcript_path and transcript_path.strip():
+        if not os.path.isfile(transcript_path):
+            print(
+                json.dumps({"error": f"Transcript file not found: {transcript_path}"}),
+                file=sys.stderr,
+            )
+            return 1
+        metrics = inspect_transcript_jsonl(transcript_path)
+        epoch = metrics.compaction_count
+
+    contract_text = Path(contract_file).read_text(encoding="utf-8")
+    cache = DeltaContractCache(state_file=delta_cache_file or None)
+    result = cache.prepare_injection(
+        session_id.strip(),
+        contract_text,
+        compaction_epoch=epoch,
+    )
+    print(
+        json.dumps(
+            {
+                "inject": result.inject,
+                "reason": result.reason,
+                "sha256": result.sha256,
+                "compaction_epoch": result.compaction_epoch,
+                "saved_chars": result.saved_chars,
+                "payload": result.payload,
+            }
+        )
+    )
+    return 0
+
+
+def _emit_error(
+    rule: str,
+    reason: str,
+    *,
+    output_format: HarnessFormat,
+    fail_exit_code: bool,
+) -> int:
+    err = {"decision": "deny", "rule": rule, "reason": reason}
+    payload, default_rc, stderr_msg = format_hook_output(err, output_format)
+    if payload is not None:
+        print(json.dumps(payload))
+    if stderr_msg:
+        print(stderr_msg, file=sys.stderr)
+    if default_rc != 0:
+        return default_rc
+    return 2 if fail_exit_code else 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if raw_argv and raw_argv[0] == "pre-invocation":
+        pre_parser = argparse.ArgumentParser(
+            prog="agent-runtime-guard pre-invocation",
+            description="Run SHA-256 delta-only contract injection check for PreInvocation hooks.",
+        )
+        pre_parser.add_argument(
+            "--delta-cache-file",
+            required=True,
+            help="Path to atomic JSON state file for DeltaContractCache.",
+        )
+        pre_parser.add_argument(
+            "--contract-file",
+            required=True,
+            help="Path to governance contract file to hash and conditionally inject.",
+        )
+        pre_parser.add_argument(
+            "--session-id",
+            required=True,
+            help="Active session/thread identifier.",
+        )
+        pre_parser.add_argument(
+            "--compaction-epoch",
+            type=int,
+            default=None,
+            help="Current compaction epoch (overridden if --transcript-path is supplied).",
+        )
+        pre_parser.add_argument(
+            "--transcript-path",
+            default=None,
+            help="Optional transcript JSONL path to derive compaction_epoch automatically.",
+        )
+        pre_args = pre_parser.parse_args(raw_argv[1:])
+        return _run_pre_invocation(
+            delta_cache_file=pre_args.delta_cache_file,
+            contract_file=pre_args.contract_file,
+            session_id=pre_args.session_id,
+            compaction_epoch=pre_args.compaction_epoch,
+            transcript_path=pre_args.transcript_path,
+        )
+
     parser = argparse.ArgumentParser(
         prog="agent-runtime-guard",
         description="Pure-stdlib deterministic multi-agent governance hook evaluator.",
@@ -196,48 +311,111 @@ def main(argv: list[str] | None = None) -> int:
         help="Real owner turn threshold that triggers hard rotation (default: 25).",
     )
     parser.add_argument(
+        "--handoff-file",
+        action="append",
+        default=[],
+        help="Basename allowed during session rotation handoff (repeatable).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["auto", "canonical", "claude-code", "antigravity"],
+        default="auto",
+        help="Hook output contract (default: auto-detected from stdin JSON payload).",
+    )
+    parser.add_argument(
         "--fail-exit-code",
         action="store_true",
-        help="Exit with code 2 when the hook verdict is 'deny' (default: exit 0 with JSON).",
+        help="Exit with code 2 when the hook verdict is 'deny' (always 2 in claude-code format).",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--delta-cache-file",
+        default=None,
+        help="Run PreInvocation DeltaContractCache mode using this state file.",
+    )
+    parser.add_argument(
+        "--contract-file",
+        default=None,
+        help="Governance contract file path for PreInvocation DeltaContractCache mode.",
+    )
+    parser.add_argument(
+        "--session-id",
+        default=None,
+        help="Session identifier for PreInvocation DeltaContractCache mode.",
+    )
+    parser.add_argument(
+        "--compaction-epoch",
+        type=int,
+        default=None,
+        help="Compaction epoch for PreInvocation DeltaContractCache mode.",
+    )
+    parser.add_argument(
+        "--transcript-path",
+        default=None,
+        help="Transcript JSONL path to derive compaction_epoch in DeltaContractCache mode.",
+    )
+    args = parser.parse_args(raw_argv)
 
     if args.demo:
         return run_demo()
 
+    if args.delta_cache_file or args.contract_file:
+        return _run_pre_invocation(
+            delta_cache_file=args.delta_cache_file or "",
+            contract_file=args.contract_file or "",
+            session_id=args.session_id or "",
+            compaction_epoch=args.compaction_epoch,
+            transcript_path=args.transcript_path,
+        )
+
     raw = sys.stdin.read().strip()
     if not raw:
+        if args.format == "claude-code":
+            return _emit_error(
+                "invalid_event_json",
+                "Empty hook JSON payload denied (fail-closed)",
+                output_format="claude-code",
+                fail_exit_code=True,
+            )
         parser.print_help(sys.stderr)
         return 1
 
+    fallback_fmt: HarnessFormat = "canonical" if args.format == "auto" else args.format
     try:
         event = json.loads(raw)
     except json.JSONDecodeError as exc:
-        err = {
-            "decision": "deny",
-            "rule": "invalid_event_json",
-            "reason": f"Malformed hook JSON: {exc}",
-        }
-        print(json.dumps(err))
-        return 2 if args.fail_exit_code else 0
+        return _emit_error(
+            "invalid_event_json",
+            f"Malformed hook JSON: {exc}",
+            output_format=fallback_fmt,
+            fail_exit_code=args.fail_exit_code,
+        )
 
     if not isinstance(event, dict):
-        err = {
-            "decision": "deny",
-            "rule": "invalid_event_json",
-            "reason": "Hook JSON payload must be an object",
-        }
-        print(json.dumps(err))
-        return 2 if args.fail_exit_code else 0
+        return _emit_error(
+            "invalid_event_json",
+            "Hook JSON payload must be an object",
+            output_format=fallback_fmt,
+            fail_exit_code=args.fail_exit_code,
+        )
 
+    output_fmt: HarnessFormat = (
+        detect_harness_format(event) if args.format == "auto" else args.format
+    )
     config = GuardConfig(
         workspace_root=args.workspace,
         max_binary_bytes=args.max_binary_bytes,
         max_compactions=args.max_compactions,
         max_owner_turns=args.max_owner_turns,
+        allowed_handoff_basenames=frozenset(args.handoff_file),
     )
     decision = evaluate_pre_tool_use(event, config)
-    print(json.dumps(decision.to_dict()))
+    payload, default_rc, stderr_msg = format_hook_output(decision.to_dict(), output_fmt)
+    if payload is not None:
+        print(json.dumps(payload))
+    if stderr_msg:
+        print(stderr_msg, file=sys.stderr)
+    if default_rc != 0:
+        return default_rc
     if args.fail_exit_code and not decision.allowed:
         return 2
     return 0
