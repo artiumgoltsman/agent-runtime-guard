@@ -496,7 +496,7 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
             "deny",
         )
 
-        # Claude Code MultiEdit inside workspace -> allowed with exit 0
+        # Claude Code MultiEdit inside workspace -> silent exit 0 (never auto-approves!)
         claude_edit_ok = {
             "session_id": "cc-sess-01",
             "cwd": str(self.ws),
@@ -505,15 +505,39 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
             "tool_input": {"file_path": str(self.ws / "app.py"), "edits": []},
         }
         stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
         with (
             patch("sys.stdin", io.StringIO(json.dumps(claude_edit_ok))),
             patch("sys.stdout", stdout_buf),
+            patch("sys.stderr", stderr_buf),
         ):
             rc = cli_main(["--workspace", str(self.ws)])
         self.assertEqual(rc, 0)
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertEqual(stderr_buf.getvalue(), "")
+
+        # Claude Code PowerShell tool escaping workspace -> denied with exit 2
+        claude_ps_escape = {
+            "session_id": "cc-sess-01",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "PowerShell",
+            "tool_input": {
+                "command": f"Set-Content -Path '{self.sibling / 'leak.txt'}' -Value 'x'",
+            },
+        }
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch("sys.stdin", io.StringIO(json.dumps(claude_ps_escape))),
+            patch("sys.stdout", stdout_buf),
+            patch("sys.stderr", stderr_buf),
+        ):
+            rc = cli_main(["--workspace", str(self.ws)])
+        self.assertEqual(rc, 2)
         self.assertEqual(
             json.loads(stdout_buf.getvalue())["hookSpecificOutput"]["permissionDecision"],
-            "allow",
+            "deny",
         )
 
         # Unknown Claude Code tool (e.g. WebFetch) keeps explicit name and safe allow default
@@ -608,6 +632,11 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
             f"git -C '{self.sibling}' commit -m 'escape'",
             f"git -C '{self.sibling}' reset --hard HEAD",
             "echo x > ../sibling-repo/escape.txt",
+            "cd ../sibling-repo && rm app.py",
+            "cd ../sibling-repo; git commit -m 'escape'",
+            "echo ok & rm ../sibling-repo/app.py",
+            "echo leak > ~/outside_home_escape.txt",
+            "rm ~/outside_home_escape.txt",
         ):
             verdict = check_shell_command(bad_cmd, str(self.ws))
             self.assertFalse(verdict.allowed, f"Expected shell guard to deny: {bad_cmd}")
@@ -710,11 +739,90 @@ class MultiHarnessAndShellGuardTests(unittest.TestCase):
         self.assertEqual(d3["reason"], "compaction_epoch_incremented")
         self.assertEqual(d3["compaction_epoch"], 1)
 
+    def test_claude_code_nested_transcript_jsonl_turns_and_compact_boundary(self) -> None:
+        tr = self.base / "claude_session.jsonl"
+        lines = [
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "u1",
+                    "message": {"role": "user", "content": "Fix the build"},
+                }
+            ),
+            # Tool result inside type="user" must NOT count as a new owner turn
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "u2",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}],
+                    },
+                }
+            ),
+            # Sidechain / meta / compact summary must be filtered as non-owner turns
+            json.dumps(
+                {
+                    "type": "user",
+                    "isSidechain": True,
+                    "message": {"role": "user", "content": "Subagent prompt"},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "message": {"role": "user", "content": "System hook note"},
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "u3",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Turn 2"}]},
+                }
+            ),
+            json.dumps({"type": "system", "subtype": "compact_boundary", "tokensBefore": 190000}),
+            json.dumps(
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "message": {"role": "user", "content": "Summary of prior conversation"},
+                }
+            ),
+        ]
+        tr.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        metrics = inspect_transcript_jsonl(tr)
+        self.assertEqual(metrics.real_owner_turns, 2)
+        self.assertEqual(metrics.filtered_async_wakeups, 3)
+        self.assertEqual(metrics.compaction_count, 1)
+
+        # Verify Claude Code PreToolUse Write is blocked once compact_boundary occurred
+        ev = {
+            "session_id": "cc-compact",
+            "cwd": str(self.ws),
+            "hook_event_name": "PreToolUse",
+            "transcript_path": str(tr),
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(self.ws / "app.py"), "content": "x = 2\n"},
+        }
+        verdict = evaluate_pre_tool_use(ev, GuardConfig(str(self.ws)))
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.rule, "session_circuit_breaker")
+
     def test_format_hook_output_contracts(self) -> None:
+        allow = {"decision": "allow", "rule": "ok", "reason": "allowed"}
+        p_cc_ok, rc_cc_ok, err_cc_ok = format_hook_output(allow, "claude-code")
+        self.assertIsNone(p_cc_ok)
+        self.assertEqual(rc_cc_ok, 0)
+        self.assertEqual(err_cc_ok, "")
+
         deny = {"decision": "deny", "rule": "r", "reason": "blocked"}
         p_cc, rc_cc, err_cc = format_hook_output(deny, "claude-code")
         self.assertEqual(rc_cc, 2)
         self.assertEqual(err_cc, "blocked")
+        assert p_cc is not None
         self.assertEqual(p_cc["hookSpecificOutput"]["permissionDecision"], "deny")
 
         p_ag, rc_ag, err_ag = format_hook_output(deny, "antigravity")

@@ -3,7 +3,9 @@
 Supports three hook wire formats:
 - ``canonical``: ``{"tool": ..., "path": ..., "command": ..., "cwd": ..., "transcript_path": ...}``
 - ``claude-code``: official Claude Code ``PreToolUse`` stdin/stdout JSON contract
-  (``tool_name``, ``tool_input``, ``hookSpecificOutput.permissionDecision`` + exit code 2 on deny)
+  (``tool_name``, ``tool_input``; silent exit ``0`` on allow to preserve Claude Code's
+  native permission prompts; ``hookSpecificOutput.permissionDecision == "deny"`` +
+  ``stderr`` + exit code ``2`` on deny so it never fails open)
 - ``antigravity``: Antigravity ``PreToolUse`` contract
   (``hookEventName``, ``transcriptPath``, ``toolCall.name``, ``toolCall.args``)
 """
@@ -21,6 +23,7 @@ _CLAUDE_TOOL_MAP: dict[str, str] = {
     "multiedit": "edit_file",
     "notebookedit": "edit_file",
     "bash": "run_command",
+    "powershell": "run_command",
     "task": "delegate_task",
     "agent": "delegate_task",
 }
@@ -71,7 +74,7 @@ def normalize_hook_event(raw_event: dict[str, Any]) -> tuple[dict[str, Any], Har
             "tool": mapped_tool,
             "raw_tool": raw_name,
             "path": _first_str(args, "file_path", "notebook_path", "path"),
-            "command": _first_str(args, "command", "cmd"),
+            "command": _first_str(args, "command", "script", "cmd"),
             "cwd": _first_str(raw_event, "cwd") or _first_str(args, "cwd"),
             "transcript_path": _first_str(raw_event, "transcript_path"),
             "session_id": _first_str(raw_event, "session_id"),
@@ -109,29 +112,32 @@ def normalize_hook_event(raw_event: dict[str, Any]) -> tuple[dict[str, Any], Har
 def format_hook_output(
     decision_dict: dict[str, Any],
     output_format: HarnessFormat,
-) -> tuple[dict[str, Any], int, str]:
+) -> tuple[dict[str, Any] | None, int, str]:
     """Format a guard verdict for the target harness.
 
-    Returns ``(json_payload, default_exit_code, stderr_message)``.
-    In ``claude-code`` mode, denied decisions ALWAYS return exit code ``2``,
-    structured ``hookSpecificOutput.permissionDecision == "deny"``, and a stderr
-    feedback string so Claude Code never fails open.
+    Returns ``(json_payload_or_none, default_exit_code, stderr_message)``.
+    In ``claude-code`` mode:
+    - Allowed decisions return ``(None, 0, "")`` (silent pass-through) so Claude Code's
+      native user permission prompts are never bypassed.
+    - Denied decisions ALWAYS return exit code ``2``, structured
+      ``hookSpecificOutput.permissionDecision == "deny"``, and a stderr feedback string
+      so Claude Code never fails open.
     """
     decision = str(decision_dict.get("decision", "deny"))
     reason = str(decision_dict.get("reason", ""))
     allowed = decision == "allow"
 
     if output_format == "claude-code":
+        if allowed:
+            return None, 0, ""
         payload = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "allow" if allowed else "deny",
+                "permissionDecision": "deny",
                 "permissionDecisionReason": reason,
             }
         }
-        if not allowed:
-            return payload, 2, reason
-        return payload, 0, ""
+        return payload, 2, reason
 
     if output_format == "antigravity":
         payload_ag: dict[str, Any] = {

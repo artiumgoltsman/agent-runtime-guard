@@ -226,7 +226,8 @@ def _emit_error(
 ) -> int:
     err = {"decision": "deny", "rule": rule, "reason": reason}
     payload, default_rc, stderr_msg = format_hook_output(err, output_format)
-    print(json.dumps(payload))
+    if payload is not None:
+        print(json.dumps(payload))
     if stderr_msg:
         print(stderr_msg, file=sys.stderr)
     if default_rc != 0:
@@ -402,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     decision = evaluate_pre_tool_use(event, config)
     payload, default_rc, stderr_msg = format_hook_output(decision.to_dict(), output_fmt)
-    print(json.dumps(payload))
+    if payload is not None:
+        print(json.dumps(payload))
     if stderr_msg:
         print(stderr_msg, file=sys.stderr)
     if default_rc != 0:

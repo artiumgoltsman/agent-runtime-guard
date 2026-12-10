@@ -23,6 +23,7 @@ _COMPACTION_TYPES: frozenset[str] = frozenset(
     {
         "compaction",
         "context_compaction",
+        "compact_boundary",
         "checkpoint",
         "summary_checkpoint",
         "context_summary",
@@ -88,20 +89,31 @@ class SessionMetrics:
                 raise ValueError(f"{field_name} must be a non-negative integer, got {val!r}")
 
 
+def _extract_content_text(val: Any) -> str:
+    if isinstance(val, str):
+        return val.lstrip()
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        if parts:
+            return "".join(parts).lstrip()
+    return ""
+
+
 def _extract_text_preview(record: dict[str, Any]) -> str:
+    msg = record.get("message")
+    if isinstance(msg, dict):
+        nested = _extract_content_text(msg.get("content"))
+        if nested:
+            return nested
     for key in ("content", "text", "message"):
-        val = record.get(key)
-        if isinstance(val, str):
-            return val.lstrip()
-        if isinstance(val, list):
-            parts: list[str] = []
-            for item in val:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-            if parts:
-                return "".join(parts).lstrip()
+        text = _extract_content_text(record.get(key))
+        if text:
+            return text
     return ""
 
 
@@ -109,17 +121,51 @@ def _is_compaction_record(record: dict[str, Any]) -> bool:
     if record.get("compacted") is True or record.get("is_compaction") is True:
         return True
     rec_type = str(record.get("type") or record.get("event") or "").strip().lower()
-    return rec_type in _COMPACTION_TYPES
+    if rec_type in _COMPACTION_TYPES:
+        return True
+    subtype = str(record.get("subtype") or "").strip().lower()
+    return subtype in _COMPACTION_TYPES
+
+
+def _is_tool_result_only(content: Any) -> bool:
+    if not isinstance(content, list) or not content:
+        return False
+    return all(
+        isinstance(item, dict) and str(item.get("type") or "").lower() == "tool_result"
+        for item in content
+    )
 
 
 def _is_user_turn_record(record: dict[str, Any]) -> bool:
+    msg = record.get("message")
+    nested_role = ""
+    nested_content: Any = None
+    if isinstance(msg, dict):
+        nested_role = str(msg.get("role") or "").strip().lower()
+        nested_content = msg.get("content")
+
     role = str(record.get("role") or "").strip().lower()
     rec_type = str(record.get("type") or record.get("event") or "").strip().lower()
-    return role == "user" or rec_type in {"user_message", "owner_turn"}
+    is_user = (
+        role == "user"
+        or nested_role == "user"
+        or rec_type in {"user", "user_message", "user_input", "owner_turn"}
+    )
+    if not is_user:
+        return False
+    # Claude Code records tool_result arrays inside type="user" / message.role="user" events;
+    # these are tool responses, not new owner turns.
+    return not (_is_tool_result_only(nested_content) or _is_tool_result_only(record.get("content")))
 
 
 def _is_async_wakeup(record: dict[str, Any]) -> bool:
-    if record.get("is_async_wakeup") is True or record.get("synthetic") is True:
+    if (
+        record.get("is_async_wakeup") is True
+        or record.get("synthetic") is True
+        or record.get("isSidechain") is True
+        or record.get("isMeta") is True
+        or record.get("isCompactSummary") is True
+    ):
         return True
     source = str(record.get("source") or record.get("origin") or "").strip().lower()
     if source in _ASYNC_SOURCES:
